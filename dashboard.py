@@ -16,26 +16,33 @@ st.set_page_config(
 
 os.makedirs(config.EXPORT_DIR, exist_ok=True)
 
-# Persist active driver details across reruns
-if "active_driver_name" not in st.session_state:
-    st.session_state.active_driver_name = ""
-if "active_driver_license" not in st.session_state:
-    st.session_state.active_driver_license = ""
-if "nav_section" not in st.session_state:
-    st.session_state.nav_section = "Start Live DMS"
+# Initialize session state variables so selections persist across live reruns
+st.session_state.setdefault("active_driver_name", "")
+st.session_state.setdefault("active_driver_license", "")
+st.session_state.setdefault("nav_section", "Start Live DMS")
+st.session_state.setdefault("selected_file", None)
 
-def get_valid_sessions():
-    files = sorted(glob.glob(os.path.join(config.EXPORT_DIR, "dms_session_*.csv")), reverse=True)
+def get_valid_sessions(include_empty=False):
+    files = glob.glob(os.path.join(config.EXPORT_DIR, "dms_session_*.csv"))
+    # Sort by actual modification timestamp (newest first), NOT alphabetical filename
+    files = sorted(files, key=os.path.getmtime, reverse=True)
     valid = []
     for f in files:
         try:
-            if os.path.getsize(f) > 250:  # Skip empty/aborted 0-second files
+            if include_empty or os.path.getsize(f) > 150:
                 valid.append(f)
         except OSError:
             continue
     return valid
 
 session_files = get_valid_sessions()
+
+# Keep current selected_file if it still exists; otherwise fall back to newest
+if st.session_state.selected_file not in session_files:
+    st.session_state.selected_file = session_files[0] if session_files else None
+
+def on_csv_change():
+    st.session_state.selected_file = st.session_state.csv_selector
 
 # --- SLIDE-OUT MENU (Top-Left > / ☰) ---
 with st.sidebar:
@@ -55,20 +62,34 @@ with st.sidebar:
 
     st.divider()
     live_stream = st.toggle("Live Stream Mode (1.5s)", value=True)
+    follow_latest = st.checkbox(
+        "Auto-follow newest session",
+        value=False,
+        help="Automatically switches to the newest CSV file created on disk"
+    )
+
     if st.button("Refresh Now", use_container_width=True):
         st.rerun()
 
     st.divider()
     if session_files:
-        if live_stream:
-            selected_file = session_files[0]
-            st.caption(f"Streaming: `{os.path.basename(selected_file)}`")
-        else:
-            selected_file = st.selectbox(
-                "Select Session CSV:",
-                session_files,
-                format_func=lambda p: os.path.basename(p)
-            )
+        if follow_latest:
+            st.session_state.selected_file = session_files[0]
+
+        current_idx = (
+            session_files.index(st.session_state.selected_file)
+            if st.session_state.selected_file in session_files
+            else 0
+        )
+        selected_file = st.selectbox(
+            "Active Session CSV:",
+            options=session_files,
+            index=current_idx,
+            key="csv_selector",
+            on_change=on_csv_change,
+            format_func=lambda p: os.path.basename(p)
+        )
+        st.session_state.selected_file = selected_file
     else:
         selected_file = None
         st.caption("No recorded sessions yet.")
@@ -132,7 +153,7 @@ with hdr_right:
     else:
         st.info("LIVE STREAMING: PAUSED")
 
-# SECTION 1: START LIVE DMS (Requires Real Driver Name & License)
+# SECTION 1: START LIVE DMS
 if section == "Start Live DMS":
     st.subheader("Driver Registration & Session Launch")
     with st.form("driver_launch_form"):
@@ -159,16 +180,30 @@ if section == "Start Live DMS":
             else:
                 st.session_state.active_driver_name = name_val
                 st.session_state.active_driver_license = lic_val
+                before_files = set(get_valid_sessions(include_empty=True))
+
                 subprocess.Popen([sys.executable, "main.py", name_val, lic_val])
+
+                # Wait up to 3 seconds for main.py to create its new CSV and lock onto it
+                new_file = None
+                for _ in range(15):
+                    time.sleep(0.2)
+                    after_files = get_valid_sessions(include_empty=True)
+                    created = [f for f in after_files if f not in before_files]
+                    if created:
+                        new_file = created[0]
+                        break
+
+                if new_file:
+                    st.session_state.selected_file = new_file
                 st.session_state.nav_section = "Telemetry & Live Graphs"
-                time.sleep(1.2)  # Wait for initial CSV header creation
                 st.rerun()
 
 # SECTION 2: TELEMETRY & LIVE GRAPHS
 elif section == "Telemetry & Live Graphs":
     df = load_active_df(selected_file)
     if df is None:
-        st.info("Waiting for live telemetry... Go to **Start Live DMS** in the top-left menu to begin.")
+        st.info("Waiting for live telemetry frames... Keep the camera window open or select a recorded CSV in the sidebar.")
     else:
         d_name = df["DriverName"].iloc[0] if "DriverName" in df.columns else "Unknown"
         d_lic = df["DriverLicense"].iloc[0] if "DriverLicense" in df.columns else "N/A"
@@ -233,7 +268,7 @@ elif section == "Telemetry & Live Graphs":
             st.subheader("4. Composite Risk Score (0–100)")
             st.altair_chart(plot_live_metric(smooth_df, "RiskScore", "Risk Score", "#19D3F3", avg_risk, y_max=100), use_container_width=True)
 
-# SECTION 3: FLEET DIRECTORY (With Cleanup Controls)
+# SECTION 3: FLEET DIRECTORY
 elif section == "Fleet Directory":
     hdr_f, btn_f = st.columns([3, 1])
     with hdr_f:
@@ -248,6 +283,7 @@ elif section == "Fleet Directory":
                         removed += 1
                     except OSError:
                         pass
+            st.session_state.selected_file = None
             st.success(f"Removed {removed} Demo Driver log(s).")
             time.sleep(0.5)
             st.rerun()
@@ -274,7 +310,7 @@ elif section == "Fleet Directory":
                 continue
         st.dataframe(pd.DataFrame(fleet_rows), use_container_width=True, hide_index=True)
 
-# SECTION 4: ALERT EVENT LOG (Grouped into Clean Alert Episodes)
+# SECTION 4: ALERT EVENT LOG
 elif section == "Alert Event Log":
     st.subheader("Safety Alert Episodes & CSV Export")
     df = load_active_df(selected_file)
@@ -288,7 +324,6 @@ elif section == "Alert Event Log":
             default=available_states or ["ADVISORY", "WARNING", "CRITICAL HAZARD"]
         )
 
-        # Group consecutive identical states into single alert episodes instead of 20 rows/sec
         df["Episode"] = (df["State"] != df["State"].shift()).cumsum()
         alert_only = df[df["State"].isin(selected_states)]
 
